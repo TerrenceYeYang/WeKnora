@@ -1,0 +1,152 @@
+name: Publish syncfix test app and compare downloads
+on:
+  push:
+    branches: ['build/syncfix-0.8.3-1']
+    paths: ['.github/workflows/publish-syncfix.yml']
+permissions:
+  contents: write
+  packages: write
+concurrency: publish-syncfix-0-8-3-1
+jobs:
+  publish:
+    if: github.repository == 'TerrenceYeYang/WeKnora' && github.actor == 'TerrenceYeYang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TAG: app-0.8.3-syncfix.1
+      IMAGE: ghcr.io/terrenceyeyang/weknora-app:0.8.3-syncfix.1
+      FILE: weknora-app-0.8.3-syncfix.1-linux-amd64.tar.gz
+      MANIFEST: sha256:0473bda84944fbd6e11e7ff8a96886c8891e239db34efb1fa94cdd3a5c6a1264
+      CONFIG: sha256:c9fc94b865eb63a1cd77036f76573bd1992e09517ca030b3f18b8669b8ec1128
+      BINARY: ce1f8822560d58c8731761a83b2a3dd1523885518115abee1e0d3e7881c14115
+      GH_REPO: TerrenceYeYang/WeKnora
+    steps:
+      - name: Fetch the pinned upstream Linux AMD64 layers
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo; then sudo apt-get update -qq; sudo apt-get install -y skopeo; fi
+          skopeo copy --retry-times 3 --preserve-digests docker://docker.io/wechatopenai/weknora-app@sha256:28739bcf58a8f8e0fd3f5c120329d2ec538128ce52295ffb46ca47e0deee62c1 dir:base
+      - name: Assemble staged binaries and verify the complete archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import concurrent.futures,hashlib,json,os,subprocess,time,tarfile,shutil,gzip
+          from pathlib import Path
+          def digest(p):
+              with p.open('rb') as src:return hashlib.file_digest(src,'sha256').hexdigest()
+          def gh(path):
+              return subprocess.check_output(['gh','api',path])
+          def asset(name):
+              a=assets[name]
+              assert a['state']=='uploaded'
+              path=Path(name)
+              for attempt in range(4):
+                  with path.open('wb') as f:
+                      rc=subprocess.run(['gh','api',repo+'/releases/assets/'+str(a['id']),'-H','Accept: application/octet-stream'],stdout=f).returncode
+                  if not rc and 'sha256:'+digest(path)==a['digest']:return path
+                  time.sleep(attempt+1)
+              raise ValueError(name)
+          repo='repos/TerrenceYeYang/WeKnora'
+          release=json.loads(gh(repo+'/releases/483134138'))
+          assert release['draft'] and release['tag_name']=='app-0.8.3-syncfix.1'
+          assets={a['name']:a for a in release['assets']}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              template,*pieces=pool.map(asset,['skeleton.gz']+['layer-%03d.part'%i for i in range(85)])
+          assert digest(template)=='e46f49580f150822f49184f9423e9c277725962e900da9b472a4c97afb7d3c6e'
+          patch=Path('layer.tar.gz')
+          with patch.open('wb') as out:
+              for p in pieces:
+                  with p.open('rb') as src:shutil.copyfileobj(src,out)
+          assert digest(patch)=='3c2bef471c2b2d77ff409eebba8687f5f8a625b7e0fb0e02e8c2ec68276796ce'
+          tar=Path('image.tar')
+          with gzip.open(template,'rb') as src,tar.open('wb') as out:shutil.copyfileobj(src,out,1024*1024)
+          with tarfile.open(tar,'r:') as a:
+              files=a.getmembers()
+              assert len(files)==24
+          with tar.open('r+b') as f:
+              for entry in files[5:]:
+                  h=Path(entry.name).name
+                  src=patch if h==digest(patch) else Path('base')/h
+                  assert digest(src)==h and src.stat().st_size==entry.size
+                  f.seek(entry.offset_data)
+                  with src.open('rb') as reader:shutil.copyfileobj(reader,f,1024*1024)
+          assert digest(tar)=='f64b9562feda2e1f459b464aefebebb106c94899a950e892ff1868b4fd68757d'
+          print('Archive content verified against locally assembled Linux AMD64 image')
+          with tar.open('rb') as src,open(os.environ['FILE'],'wb') as f,gzip.GzipFile(filename='',fileobj=f,mode='wb',compresslevel=1,mtime=0) as out:
+              shutil.copyfileobj(src,out,1024*1024)
+          print('archive_sha256',digest(Path(os.environ['FILE'])))
+      - name: Verify Docker load and the executable in a disposable container
+        run: |
+          set -euo pipefail
+          mkdir oci
+          tar xf image.tar -C oci
+          test "sha256:$(skopeo inspect --raw oci:oci | sha256sum | cut -d' ' -f1)" = "$MANIFEST"
+          docker image load -i "$FILE"
+          test "$(docker inspect --format '{{.Id}}' "$IMAGE")" = "$CONFIG"
+          docker run --rm --read-only --network none --entrypoint /bin/sh "$IMAGE" -ec 'sha256sum /app/WeKnora; test -s /app/LICENSE; test -s /app/THIRD_PARTY_NOTICES.md' | grep -F "$BINARY"
+          docker run --rm --read-only --network none --entrypoint /usr/bin/ldd "$IMAGE" | tee ldd.txt
+          if grep -F 'not found' ldd.txt; then exit 1; fi
+          docker image rm "$IMAGE"
+      - name: Push the verified OCI manifest and upload the release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | skopeo login --authfile "$RUNNER_TEMP/registry.json" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          function upload_registry {
+            local current
+            current="$(skopeo inspect --authfile "$RUNNER_TEMP/registry.json" --format '{{.Digest}}' "docker://$IMAGE" 2>/dev/null || true)"
+            if [[ -n "$current" ]]; then
+              test "$current" = "$MANIFEST"
+              echo "Matching manifest already exists"
+            else
+              /usr/bin/time -f 'METRIC registry_upload %e' skopeo copy --authfile "$RUNNER_TEMP/registry.json" --retry-times 3 --preserve-digests oci:oci "docker://$IMAGE"
+            fi
+            test "$(skopeo inspect --authfile "$RUNNER_TEMP/registry.json" --format '{{.Digest}}' "docker://$IMAGE")" = "$MANIFEST"
+            echo "VERIFIED registry $MANIFEST"
+          }
+          function upload_release {
+            test "$(gh api repos/$GH_REPO/releases/483134138 --jq .draft)" = true
+            local archive_digest
+            archive_digest="sha256:$(sha256sum "$FILE" | cut -d' ' -f1)"
+            if ! gh api repos/$GH_REPO/releases/483134138 --jq '.assets[].digest' | grep -Fx "$archive_digest"; then
+              /usr/bin/time -f 'METRIC release_upload %e' gh release upload "$TAG" "$FILE" --repo "$GH_REPO"
+            fi
+            gh api repos/$GH_REPO/releases/483134138 --jq '.assets[].digest' | grep -Fx "$archive_digest"
+            echo "VERIFIED release $archive_digest"
+          }
+          upload_registry & p1=$!
+          upload_release & p2=$!
+          r1=0; r2=0
+          wait "$p1" || r1=$?
+          wait "$p2" || r2=$?
+          test "$r1:$r2" = '0:0'
+      - name: Compare three fresh downloads on this runner 
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          id=$(gh api repos/$GH_REPO/releases/483134138 --jq '.assets[] | select(.name == "weknora-app-0.8.3-syncfix.1-linux-amd64.tar.gz") | .id')
+          test -n "$id"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          function from_release {
+            /usr/bin/time -f 'METRIC release_download %e' curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GH_REPO/releases/assets/$id" -o fresh.tar.gz
+            /usr/bin/time -f 'METRIC docker_load %e' docker image load -i fresh.tar.gz
+            test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$CONFIG"
+            cmp "$FILE" fresh.tar.gz
+            docker image rm "$IMAGE" >/dev/null
+          }
+          function from_registry {
+            /usr/bin/time -f 'METRIC docker_pull %e' docker pull --platform linux/amd64 "$IMAGE" >pull.log
+            test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$CONFIG"
+            grep -F "Digest: $MANIFEST" pull.log
+            docker image rm "$IMAGE" >/dev/null
+          }
+          from_release
+          from_registry
+          from_registry
+          from_release
+          from_release
+          from_registry
+          docker logout ghcr.io
