@@ -389,6 +389,9 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 		_ = s.dsRepo.Update(ctx, ds)
 	}
 
+	if ds.Status == types.DataSourceStatusActive && ds.SyncSchedule != "" && s.scheduler != nil {
+		return s.scheduler.EnsureScheduled(ctx, ds.ID)
+	}
 	return nil
 }
 
@@ -1205,6 +1208,10 @@ func (s *DataSourceService) updateSyncRunResult(
 	ds.LastSyncResult = resultJSON
 	if err := s.dsRepo.UpdateSyncState(ctx, ds); err != nil {
 		logger.Errorf(ctx, "failed to update data source: %v", err)
+	} else if ds.Status == types.DataSourceStatusActive && ds.SyncSchedule != "" && s.scheduler != nil {
+		if err := s.scheduler.EnsureScheduled(ctx, ds.ID); err != nil {
+			logger.Errorf(ctx, "failed to restore sync schedule for ds=%s: %v", ds.ID, err)
+		}
 	}
 	action := types.AuditActionDataSourceSyncCompleted
 	outcome := types.AuditOutcomeSuccess

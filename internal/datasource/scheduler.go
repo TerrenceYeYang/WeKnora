@@ -134,6 +134,33 @@ func (s *Scheduler) AddOrUpdate(ds *types.DataSource) error {
 	return s.addEntryLocked(ds)
 }
 
+// EnsureScheduled restores a timer missed when Start skipped a source in error.
+// Do not replace an existing timer: doing so would reset @every schedules.
+func (s *Scheduler) EnsureScheduled(ctx context.Context, id string) error {
+	s.mu.Lock()
+	_, exists := s.entries[id]
+	s.mu.Unlock()
+	if exists {
+		return nil
+	}
+
+	// A sync can finish after a pause or a settings change. Consult the
+	// committed row without holding the scheduler lock across database I/O.
+	ds, err := s.dsRepo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if ds.Status != types.DataSourceStatusActive || ds.SyncSchedule == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.entries[id]; exists {
+		return nil
+	}
+	return s.addEntryLocked(ds)
+}
+
 // Remove removes the cron entry for a data source.
 func (s *Scheduler) Remove(dataSourceID string) {
 	s.mu.Lock()
