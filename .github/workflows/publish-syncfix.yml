@@ -85,7 +85,7 @@ jobs:
           docker image load -i "$FILE"
           test "$(docker inspect --format '{{.Id}}' "$IMAGE")" = "$CONFIG"
           docker run --rm --read-only --network none --entrypoint /bin/sh "$IMAGE" -ec 'sha256sum /app/WeKnora; test -s /app/LICENSE; test -s /app/THIRD_PARTY_NOTICES.md' | grep -F "$BINARY"
-          docker run --rm --read-only --network none --entrypoint /usr/bin/ldd "$IMAGE" | tee ldd.txt
+          docker run --rm --read-only --network none --entrypoint /usr/bin/ldd "$IMAGE" /app/WeKnora | tee ldd.txt
           if grep -F 'not found' ldd.txt; then exit 1; fi
           docker image rm "$IMAGE"
       - name: Push the verified OCI manifest and upload the release archive
