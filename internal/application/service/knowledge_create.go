@@ -1331,7 +1331,7 @@ func (s *knowledgeService) triggerManualProcessing(ctx context.Context,
 		}
 		updatedContent, storedImages, resolveErr := s.imageResolver.ResolveRemoteImages(ctx, clean, fileSvc, knowledge.TenantID)
 		if resolveErr != nil {
-			logger.Warnf(ctx, "Remote image resolution partially failed: %v", resolveErr)
+			logger.Warnf(ctx, "Remote image resolution partially failed for knowledge %s: %v", knowledge.ID, resolveErr)
 		}
 		if len(storedImages) > 0 {
 			logger.Infof(ctx, "Resolved %d remote images for manual knowledge %s", len(storedImages), knowledge.ID)
