@@ -354,6 +354,18 @@ func (s *DataSourceService) DeleteDataSource(ctx context.Context, id string) err
 	return nil
 }
 
+// recordDataSourceFailure leaves paused sources paused and never writes back a
+// stale configuration. The caller still returns the original operation error.
+func (s *DataSourceService) recordDataSourceFailure(ctx context.Context, ds *types.DataSource, message string) {
+	if ds.Status == types.DataSourceStatusPaused {
+		return
+	}
+	err := s.dsRepo.UpdateStatusIfCurrent(ctx, ds.ID, ds.Status, types.DataSourceStatusError, message)
+	if err != nil {
+		logger.Warnf(ctx, "failed to record data source error for ds=%s: %v", ds.ID, err)
+	}
+}
+
 // ValidateConnection tests the connection to an external data source
 func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string) error {
 	ds, err := s.GetDataSource(ctx, dsID)
@@ -375,18 +387,18 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 
 	// Validate connection
 	if err := connector.Validate(ctx, config); err != nil {
-		// Update data source with error
-		ds.Status = types.DataSourceStatusError
-		ds.ErrorMessage = err.Error()
-		_ = s.dsRepo.Update(ctx, ds)
+		s.recordDataSourceFailure(ctx, ds, err.Error())
 		return err
 	}
 
 	// Clear error if it was previously in error state
 	if ds.Status == types.DataSourceStatusError {
+		if err := s.dsRepo.UpdateStatusIfCurrent(ctx, ds.ID, ds.Status, types.DataSourceStatusActive, ""); err != nil {
+			logger.Warnf(ctx, "failed to restore data source after validation for ds=%s: %v", ds.ID, err)
+			return errors.New("failed to restore data source after validation")
+		}
 		ds.Status = types.DataSourceStatusActive
 		ds.ErrorMessage = ""
-		_ = s.dsRepo.Update(ctx, ds)
 	}
 
 	if ds.Status == types.DataSourceStatusActive && ds.SyncSchedule != "" && s.scheduler != nil {
@@ -509,11 +521,7 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = err.Error()
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if ds.Status != types.DataSourceStatusPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = fmt.Sprintf("Failed to enqueue sync: %v", err)
-		_ = s.dsRepo.Update(ctx, ds)
+		s.recordDataSourceFailure(ctx, ds, fmt.Sprintf("Failed to enqueue sync: %v", err))
 		recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceSyncFailed,
 			"data_source", ds.ID, types.AuditOutcomeFailed,
 			map[string]any{"name": ds.Name, "type": ds.Type, "sync_log_id": syncLog.ID, "trigger": "manual"})
@@ -656,11 +664,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Connector not found: %s", ds.Type)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
-		_ = s.dsRepo.Update(ctx, ds)
+		s.recordDataSourceFailure(ctx, ds, syncLog.ErrorMessage)
 		return err
 	}
 
@@ -672,11 +676,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Invalid configuration: %v", err)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
-		_ = s.dsRepo.Update(ctx, ds)
+		s.recordDataSourceFailure(ctx, ds, syncLog.ErrorMessage)
 		return err
 	}
 	// Surface the KB's multimodal/VLM state to the connector so it only extracts
@@ -733,11 +733,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Fetch failed: %v", fetchErr)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
-		_ = s.dsRepo.Update(ctx, ds)
+		s.recordDataSourceFailure(ctx, ds, syncLog.ErrorMessage)
 		return fetchErr
 	}
 
@@ -756,11 +752,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Failed to get tenant info: %v", err)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
-		_ = s.dsRepo.Update(ctx, ds)
+		s.recordDataSourceFailure(ctx, ds, syncLog.ErrorMessage)
 		return err
 	}
 	ctx = context.WithValue(ctx, types.TenantInfoContextKey, tenant)

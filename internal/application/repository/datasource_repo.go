@@ -100,6 +100,26 @@ func (r *DataSourceRepository) Update(ctx context.Context, ds *types.DataSource)
 	})
 }
 
+// UpdateStatusIfCurrent writes only the operation outcome. A full snapshot
+// could undo a pause, configuration change or cursor update during a network call.
+func (r *DataSourceRepository) UpdateStatusIfCurrent(
+	ctx context.Context, id, previous, status, message string,
+) error {
+	if id == "" || previous == types.DataSourceStatusPaused || status == types.DataSourceStatusPaused {
+		return errors.New("invalid data source status transition")
+	}
+	result := r.db.WithContext(ctx).Model(&types.DataSource{}).
+		Where("id = ? AND status = ?", id, previous).
+		Updates(map[string]interface{}{"status": status, "error_message": message})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return errors.New("data source changed during operation")
+	}
+	return nil
+}
+
 // UpdateSyncState updates only fields managed by sync execution. GORM's
 // Updates(struct) skips zero values, so use a map here to persist cleared error
 // messages without broadening the generic Update method.
@@ -110,11 +130,14 @@ func (r *DataSourceRepository) UpdateSyncState(ctx context.Context, ds *types.Da
 	if ds.ID == "" {
 		return errors.New("data source id is empty")
 	}
+	// A worker may persist progress across a pause or resume but must never undo it.
+	status := gorm.Expr("CASE WHEN status = ? OR ? = ? THEN status ELSE ? END",
+		types.DataSourceStatusPaused, ds.Status, types.DataSourceStatusPaused, ds.Status)
 	if err := r.db.WithContext(ctx).
 		Model(&types.DataSource{}).
 		Where("id = ?", ds.ID).
 		Updates(map[string]interface{}{
-			"status":           ds.Status,
+			"status":           status,
 			"last_sync_at":     ds.LastSyncAt,
 			"last_sync_cursor": ds.LastSyncCursor,
 			"last_sync_result": ds.LastSyncResult,
