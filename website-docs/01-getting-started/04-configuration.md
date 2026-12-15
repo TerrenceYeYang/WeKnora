@@ -243,6 +243,9 @@ AWS S3 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY` 可以**同时留空**，此时走 
 | `SSRF_WHITELIST` / `SSRF_WHITELIST_EXTRA` | 空 / `searxng,qdrant,milvus,weaviate,doris-fe,doris-be,minio`（仅 app） | 出站请求 SSRF 白名单。`SSRF_WHITELIST` 为 app 与 docreader 共用；compose 只给 app 的 `SSRF_WHITELIST_EXTRA` 设了默认值，docreader 的同名变量默认为空 |
 | `SSRF_DNS_WHITELIST_ONLY` | false | 仅允许白名单出站（app 与 docreader 均读取）。开启后，不在白名单的主机在 **DNS 查询前**即被拒绝，URL 校验处不在白名单的 IP 直连也一并拒绝；域名只按名字匹配，写在白名单里的 CIDR 不再对域名生效。取值按布尔解析（`1/t/true` 开、`0/f/false` 关），**非空且无法解析的取值按「开」处理**。开启前的准备见下文 |
 | `IMAGE_HOST_KEEP_URL` | 空 | 保留原始 URL 的图片域名白名单 |
+| `IMAGE_RESOLVER_MAX_IMAGES_PER_PASS` | `30` | app 每轮图片解析上限，取值 1–1000，空值或非法值回退至 30。Markdown、HTML 外链及各类内嵌 data URI 和裸 base64 各轮独立计数。超限外链保留原引用，日志提示未处理数量。 |
+
+例如，含有 45 张 Markdown 外链图片的文章可设置 `IMAGE_RESOLVER_MAX_IMAGES_PER_PASS=50`。修改 `.env` 后重建 app 容器，再重新解析已有文档。调高上限会增加下载、存储和 OCR 开销，单张图片的 10 MiB 限制保持不变。
 
 #### 开启 `SSRF_DNS_WHITELIST_ONLY` 之前
 

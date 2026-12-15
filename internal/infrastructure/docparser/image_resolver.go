@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,12 +71,46 @@ type StoredImage struct {
 // and saves them via FileService, replacing markdown references with unified URLs.
 type ImageResolver struct {
 	// TenantID for storage path namespacing
-	TenantID uint64
+	TenantID      uint64
+	imagesPerPass int
 }
 
-// NewImageResolver creates a resolver.
+const (
+	imageLimitEnv        = "IMAGE_RESOLVER_MAX_IMAGES_PER_PASS"
+	defaultImagesPerPass = 30
+	maxImagesPerPass     = 1000
+)
+
+// NewImageResolver reads the app's per-pass image limit once at startup.
 func NewImageResolver() *ImageResolver {
-	return &ImageResolver{}
+	r := &ImageResolver{}
+	if value := strings.TrimSpace(os.Getenv(imageLimitEnv)); value != "" {
+		if n, err := strconv.Atoi(value); err == nil && n > 0 && n <= maxImagesPerPass {
+			r.imagesPerPass = n
+		} else {
+			log.Printf("WARN: invalid %s (expected 1..%d); using %d",
+				imageLimitEnv, maxImagesPerPass, defaultImagesPerPass)
+		}
+	}
+	return r
+}
+
+// The zero value retains the original per-syntax limit.
+func (r *ImageResolver) imageLimit() int {
+	if r.imagesPerPass > 0 {
+		return r.imagesPerPass
+	}
+	return defaultImagesPerPass
+}
+
+// Remaining inline matches may include wrappers that a later pass can still resolve.
+func (r *ImageResolver) inlineLimitReached(syntax string, processed, remaining int) bool {
+	if processed < r.imageLimit() {
+		return false
+	}
+	log.Printf("WARN: %s=%d reached for %s; %d remaining match(es) not scanned",
+		imageLimitEnv, r.imageLimit(), syntax, remaining)
+	return true
 }
 
 // ResolveAndStore reads images from the convert result, persists them via fileSvc,
@@ -383,7 +418,7 @@ func (r *ImageResolver) ResolveHTMLDataURIImages(
 
 	processed := 0
 	for i := len(matches) - 1; i >= 0; i-- {
-		if processed >= maxRemoteImages {
+		if r.inlineLimitReached("HTML data URI", processed, i+1) {
 			break
 		}
 		m := matches[i]
@@ -512,7 +547,7 @@ func (r *ImageResolver) resolveBareDataURIs(
 	var images []StoredImage
 	processed := 0
 	for i := len(matches) - 1; i >= 0; i-- {
-		if processed >= maxRemoteImages {
+		if r.inlineLimitReached("bare data URI", processed, i+1) {
 			break
 		}
 		m := matches[i]
@@ -587,7 +622,7 @@ func (r *ImageResolver) resolveBareBase64Prefix(
 	var images []StoredImage
 	processed := 0
 	for i := len(matches) - 1; i >= 0; i-- {
-		if processed >= maxRemoteImages {
+		if r.inlineLimitReached("bare base64", processed, i+1) {
 			break
 		}
 		m := matches[i]
@@ -643,8 +678,6 @@ func (r *ImageResolver) resolveBareBase64Prefix(
 const (
 	// maxRemoteImageSize is the maximum allowed size for a single remote image download.
 	maxRemoteImageSize = 10 * 1024 * 1024 // 10 MB
-	// maxRemoteImages is the maximum number of remote images to process per document.
-	maxRemoteImages = 30
 	// remoteImageFetchTimeout is the per-image HTTP request timeout.
 	remoteImageFetchTimeout = 15 * time.Second
 )
@@ -718,7 +751,7 @@ func (r *ImageResolver) ResolveDataURIImages(
 
 	processed := 0
 	for i := len(matches) - 1; i >= 0; i-- {
-		if processed >= maxRemoteImages {
+		if r.inlineLimitReached("Markdown data URI", processed, i+1) {
 			break
 		}
 		m := matches[i]
@@ -863,16 +896,17 @@ type remotePassStats struct {
 	overBudget int
 }
 
-func (s *remotePassStats) report(syntax string) {
+func (s *remotePassStats) report(syntax string, limit int) error {
 	if s.iconSkips > 0 {
 		log.Printf("INFO: skipped %d %s remote image(s) as icons", s.iconSkips, syntax)
 	}
 	if s.overBudget > 0 {
-		log.Printf(
-			"WARN: remote image limit of %d reached for %s images; %d reference(s) left unresolved",
-			maxRemoteImages, syntax, s.overBudget,
+		return fmt.Errorf(
+			"remote image limit of %d reached for %s images; %d reference(s) left unresolved (adjust %s)",
+			limit, syntax, s.overBudget, imageLimitEnv,
 		)
 	}
+	return nil
 }
 
 // resolveRemoteImagePass rewrites every remote http(s) reference matched by
@@ -880,17 +914,17 @@ func (s *remotePassStats) report(syntax string) {
 // image will be served from: the storage URL, or the normalized original for a
 // whitelisted host. Matches are walked in reverse so the spans still to be
 // processed stay valid after each replacement.
-func resolveRemoteImagePass(
+func (r *ImageResolver) resolveRemoteImagePass(
 	ctx context.Context,
 	markdown string,
 	spec remotePassSpec,
 	client func() *http.Client,
 	fileSvc interfaces.FileService,
 	tenantID uint64,
-) (string, []StoredImage) {
+) (string, []StoredImage, error) {
 	matches := spec.Pattern.FindAllStringSubmatchIndex(markdown, -1)
 	if len(matches) == 0 {
-		return markdown, nil
+		return markdown, nil, nil
 	}
 
 	var (
@@ -914,7 +948,7 @@ func resolveRemoteImagePass(
 			break
 		}
 
-		if stats.resolved >= maxRemoteImages {
+		if stats.resolved >= r.imageLimit() {
 			stats.overBudget++
 			continue
 		}
@@ -949,8 +983,7 @@ func resolveRemoteImagePass(
 		markdown = markdown[:start] + servingURL + markdown[end:]
 	}
 
-	stats.report(spec.Syntax)
-	return markdown, images
+	return markdown, images, stats.report(spec.Syntax, r.imageLimit())
 }
 
 // htmlAttrSrc normalizes an HTML src attribute value into the URL to request.
@@ -979,7 +1012,8 @@ func markdownSrc(raw string) string { return raw }
 
 // ResolveRemoteImages downloads remote http(s) images into storage and points
 // the document at the stored copies. Both Markdown image syntax and HTML <img>
-// tags with a quoted src are covered.
+// tags with a quoted src are covered. When a limit is reached, callers
+// should report the warning and keep both the partial result and stored images.
 func (r *ImageResolver) ResolveRemoteImages(
 	ctx context.Context,
 	markdown string,
@@ -1003,7 +1037,7 @@ func (r *ImageResolver) ResolveRemoteImages(
 
 	// Two scans, each with its own budget. Sharing one would let HTML images eat
 	// into the number of Markdown images a document already gets resolved today.
-	markdown, mdImages := resolveRemoteImagePass(ctx, markdown, remotePassSpec{
+	markdown, mdImages, mdErr := r.resolveRemoteImagePass(ctx, markdown, remotePassSpec{
 		Pattern: imgMarkdownPattern,
 		// Group 2 of imgMarkdownPattern is the target; group 1 is the alt text.
 		URLGroup: 2,
@@ -1011,7 +1045,7 @@ func (r *ImageResolver) ResolveRemoteImages(
 		SrcOf:    markdownSrc,
 	}, client, fileSvc, tenantID)
 
-	markdown, htmlImages := resolveRemoteImagePass(ctx, markdown, remotePassSpec{
+	markdown, htmlImages, htmlErr := r.resolveRemoteImagePass(ctx, markdown, remotePassSpec{
 		Pattern:  imgHTMLSrc,
 		URLGroup: searchutil.HTMLImageSrcURLGroup,
 		Syntax:   "html",
@@ -1020,7 +1054,7 @@ func (r *ImageResolver) ResolveRemoteImages(
 
 	images = append(images, mdImages...)
 	images = append(images, htmlImages...)
-	return markdown, images, nil
+	return markdown, images, errors.Join(mdErr, htmlErr)
 }
 
 // downloadImage fetches an image from remoteURL using the provided SSRF-safe

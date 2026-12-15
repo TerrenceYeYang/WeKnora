@@ -308,6 +308,7 @@ services:
       - SSRF_WHITELIST=${SSRF_WHITELIST:-}
       # 保留原始 URL 的图片域名白名单（逗号分隔，不替换为 provider://）
       - IMAGE_HOST_KEEP_URL=${IMAGE_HOST_KEEP_URL:-}
+      - IMAGE_RESOLVER_MAX_IMAGES_PER_PASS=${IMAGE_RESOLVER_MAX_IMAGES_PER_PASS:-}
       # Always allow the optional searxng sidecar, bundled vector stores, and
       # the default MinIO storage host (compose service names). User-controlled
       # endpoints are SSRF-validated and these private docker-network hosts

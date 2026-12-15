@@ -31,6 +31,8 @@ func remoteImageServer(t *testing.T) (*httptest.Server, *int64) {
 
 func allowLocalhost(t *testing.T) {
 	t.Helper()
+	// Restore the cached policy as well as the environment before the next test.
+	t.Cleanup(secutils.ResetSSRFWhitelistForTest)
 	t.Setenv("SSRF_WHITELIST", "127.0.0.1,localhost")
 	secutils.ResetSSRFWhitelistForTest()
 }
@@ -92,13 +94,14 @@ func TestResolveRemoteImages_MarkdownAndHTMLBothResolved(t *testing.T) {
 }
 
 func TestResolveRemoteImages_IndependentBudgetPerSyntax(t *testing.T) {
+	t.Setenv(imageLimitEnv, "")
 	allowLocalhost(t)
 	ts, _ := remoteImageServer(t)
 
 	// Adding HTML support must not reduce how many Markdown images a document
 	// already gets resolved: each syntax carries its own budget.
 	var b strings.Builder
-	for i := 0; i < maxRemoteImages; i++ {
+	for i := 0; i < defaultImagesPerPass; i++ {
 		fmt.Fprintf(&b, "![md%d](%s/md%d.png)\n\n", i, ts.URL, i)
 	}
 	for i := 0; i < 5; i++ {
@@ -107,8 +110,8 @@ func TestResolveRemoteImages_IndependentBudgetPerSyntax(t *testing.T) {
 
 	updated, images, _ := resolve(t, b.String())
 
-	if len(images) != maxRemoteImages+5 {
-		t.Fatalf("expected %d stored images, got %d", maxRemoteImages+5, len(images))
+	if len(images) != defaultImagesPerPass+5 {
+		t.Fatalf("expected %d stored images, got %d", defaultImagesPerPass+5, len(images))
 	}
 	if strings.Contains(updated, ts.URL) {
 		t.Errorf("a remote URL survived: %s", updated)
@@ -273,9 +276,8 @@ func TestResolveRemoteImages_WhitelistedHostAgreesWithDocument(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	t.Setenv("SSRF_WHITELIST", "127.0.0.1,localhost")
+	allowLocalhost(t)
 	t.Setenv("IMAGE_HOST_KEEP_URL", strings.TrimPrefix(ts.URL, "http://"))
-	secutils.ResetSSRFWhitelistForTest()
 
 	markdown := fmt.Sprintf(`<img src="  %s/q.png?a=1&amp;b=2  " alt="kept">`, ts.URL)
 
