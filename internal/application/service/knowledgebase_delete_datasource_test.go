@@ -57,6 +57,11 @@ func (r *kbDeleteDSRepo) FindByKnowledgeBase(_ context.Context, kbID string) ([]
 	return active, nil
 }
 func (r *kbDeleteDSRepo) Update(_ context.Context, _ *types.DataSource) error { return nil }
+
+func (r *kbDeleteDSRepo) UpdateStatusIfCurrent(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
+
 func (r *kbDeleteDSRepo) UpdateSyncState(_ context.Context, _ *types.DataSource) error {
 	return nil
 }
