@@ -53,6 +53,20 @@ func (r *fakeDataSourceRepo) Update(_ context.Context, ds *types.DataSource) err
 	return nil
 }
 
+func (r *fakeDataSourceRepo) UpdateStatusIfCurrent(
+	_ context.Context, id, previous, status, message string,
+) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ds := r.dataSources[id]
+	if ds == nil || ds.Status != previous ||
+		previous == types.DataSourceStatusPaused || status == types.DataSourceStatusPaused {
+		return ErrDataSourceInvalid
+	}
+	ds.Status, ds.ErrorMessage = status, message
+	return nil
+}
+
 func (r *fakeDataSourceRepo) UpdateSyncState(ctx context.Context, ds *types.DataSource) error {
 	return r.Update(ctx, ds)
 }

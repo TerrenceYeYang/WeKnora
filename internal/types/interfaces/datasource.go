@@ -86,6 +86,9 @@ type DataSourceRepository interface {
 	// Update updates an existing data source
 	Update(ctx context.Context, ds *types.DataSource) error
 
+	// UpdateStatusIfCurrent records a connection or sync outcome only if the observed state still holds.
+	UpdateStatusIfCurrent(ctx context.Context, id, previous, status, message string) error
+
 	// UpdateSyncState updates only fields produced by a sync run.
 	UpdateSyncState(ctx context.Context, ds *types.DataSource) error
 
