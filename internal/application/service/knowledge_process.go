@@ -4050,7 +4050,7 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 		// ResolveAndStore handles inline bytes and base64; ResolveRemoteImages handles http/https URLs.
 		updatedContent, remoteImages, remoteErr := s.imageResolver.ResolveRemoteImages(ctx, convertResult.MarkdownContent, fileSvc, tenantID)
 		if remoteErr != nil {
-			logger.Warnf(ctx, "Remote image resolution partially failed: %v", remoteErr)
+			logger.Warnf(ctx, "Remote image resolution partially failed for knowledge %s: %v", knowledge.ID, remoteErr)
 		}
 		if len(remoteImages) > 0 {
 			logger.Infof(ctx, "Resolved %d remote images for knowledge %s", len(remoteImages), knowledge.ID)
