@@ -463,3 +463,30 @@ func TestScheduler_TriggerSync_NotFound(t *testing.T) {
 		t.Error("should not enqueue for non-existent data source")
 	}
 }
+
+func TestSchedulerEnsureScheduledUsesStoredState(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeDataSourceRepo()
+	ds := &types.DataSource{ID: "recover", Status: types.DataSourceStatusPaused, SyncSchedule: "@every 6h"}
+	if err := repo.Create(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	s := NewScheduler(repo, newFakeSyncLogRepo(), &fakeTaskEnqueuer{})
+	if err := s.EnsureScheduled(ctx, ds.ID); err != nil || s.EntryCount() != 0 {
+		t.Fatalf("paused source: err=%v, entries=%d", err, s.EntryCount())
+	}
+	ds.Status = types.DataSourceStatusActive
+	if err := s.EnsureScheduled(ctx, ds.ID); err != nil {
+		t.Fatal(err)
+	}
+	before, ok := s.entries[ds.ID]
+	if !ok {
+		t.Fatal("timer missing after recovery")
+	}
+	if err := s.EnsureScheduled(ctx, ds.ID); err != nil {
+		t.Fatal(err)
+	}
+	if s.entries[ds.ID] != before || len(s.cron.Entries()) != 1 {
+		t.Fatal("repeated recovery replaced or duplicated the timer")
+	}
+}
